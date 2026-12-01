@@ -219,7 +219,7 @@ $historico_grafico = array_reverse($historico);
     <div class="card">
       <div class="panel-title">
         <span class="term-title cyan">&gt; mariadb_feed --iot_corechip.telemetria</span>
-        <span style="color:var(--muted);font-size:0.82rem;">Histórico + Atualização Ao Vivo (WSS)</span>
+        <span style="color:var(--muted);font-size:0.82rem;">Auto-Sync DB (15s) + Ao Vivo (WSS)</span>
       </div>
 
       <div class="pub-row">
@@ -271,6 +271,7 @@ $historico_grafico = array_reverse($historico);
   <script>
     const historicoGrafico = <?= json_encode($historico_grafico) ?>;
     let msgCounter = <?= $total_msgs ?>;
+    let ultimoIdBanco = <?= count($historico) > 0 ? (int)$historico[0]['id'] : 0 ?>;
 
     const initLabels = historicoGrafico.map(r => r.label_grafico);
     const initTemps  = historicoGrafico.map(r => r.temperatura !== null ? parseFloat(r.temperatura) : null);
@@ -340,6 +341,66 @@ $historico_grafico = array_reverse($historico);
       }
     });
 
+    function renderizarDoBanco(data) {
+      if (!data.ok || !Array.isArray(data.historico) || data.historico.length === 0) return;
+
+      const maisRecente = data.historico[0];
+      const novoId = parseInt(maisRecente.id, 10);
+
+      // Atualiza apenas se houver novo registro no MariaDB
+      if (novoId === ultimoIdBanco && data.total === msgCounter) return;
+
+      ultimoIdBanco = novoId;
+      msgCounter = data.total;
+
+      document.getElementById('valCount').innerText = msgCounter;
+      document.getElementById('lastTopic').innerText = 'Último: ' + maisRecente.topico;
+
+      if (maisRecente.temperatura !== null) {
+        document.getElementById('valTemp').innerText = parseFloat(maisRecente.temperatura).toFixed(1) + ' °C';
+      }
+      if (maisRecente.umidade !== null) {
+        document.getElementById('valHum').innerText = parseFloat(maisRecente.umidade).toFixed(1) + ' %';
+      }
+
+      // Reconstrói a tabela com os IDs e timestamps exatos do MariaDB
+      const tbody = document.getElementById('feedBody');
+      tbody.innerHTML = data.historico.map(r => {
+        const tFmt = r.temperatura !== null ? parseFloat(r.temperatura).toFixed(1) + ' °C' : '--';
+        const hFmt = r.umidade !== null ? parseFloat(r.umidade).toFixed(1) + ' %' : '--';
+        return `
+          <tr>
+            <td class="col-id">#${r.id}</td>
+            <td>${r.topico}</td>
+            <td class="col-temp">${tFmt}</td>
+            <td class="col-hum">${hFmt}</td>
+            <td class="col-date">${r.data_completa}</td>
+          </tr>
+        `;
+      }).join('');
+
+      // Reconstrói o gráfico em ordem cronológica
+      const ordenado = [...data.historico].reverse();
+      liveChart.data.labels = ordenado.map(r => r.label_grafico);
+      liveChart.data.datasets[0].data = ordenado.map(r => r.temperatura !== null ? parseFloat(r.temperatura) : null);
+      liveChart.data.datasets[1].data = ordenado.map(r => r.umidade !== null ? parseFloat(r.umidade) : null);
+      liveChart.update();
+    }
+
+    async function sincronizarBanco() {
+      try {
+        const res = await fetch('dados_recentes.php?t=' + Date.now(), { cache: 'no-store' });
+        const data = await res.json();
+        renderizarDoBanco(data);
+      } catch (e) {}
+    }
+
+    // Sincroniza periodicamente (mesmo se a aba ficou minimizada) e ao voltar o foco para a aba
+    setInterval(sincronizarBanco, 15000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) sincronizarBanco();
+    });
+
     function formatarDataHoraAtual() {
       const now = new Date();
       const pad = n => String(n).padStart(2, '0');
@@ -351,26 +412,24 @@ $historico_grafico = array_reverse($historico);
     const client = mqtt.connect('<?= MQTT_WSS_URL ?>', {
       username: '<?= MQTT_USER ?>',
       password: '<?= MQTT_PASS ?>',
-      clientId: 'web_dash_' + Math.random().toString(16).slice(2, 8)
+      clientId: 'web_dash_' + Math.random().toString(16).slice(2, 8),
+      reconnectPeriod: 3000
     });
 
     client.on('connect', () => {
       document.getElementById('statusBadge').classList.add('online');
       document.getElementById('statusText').innerText = 'Broker WSS Online';
       client.subscribe('#');
+      sincronizarBanco();
     });
 
     client.on('offline', () => {
       document.getElementById('statusBadge').classList.remove('online');
-      document.getElementById('statusText').innerText = 'Desconectado';
+      document.getElementById('statusText').innerText = 'Reconectando WSS...';
     });
 
     client.on('message', (topic, message) => {
       const payload = message.toString();
-      msgCounter++;
-      document.getElementById('valCount').innerText = msgCounter;
-      document.getElementById('lastTopic').innerText = 'Último: ' + topic;
-
       const { dataCompleta, labelGrafico } = formatarDataHoraAtual();
 
       try {
@@ -384,11 +443,12 @@ $historico_grafico = array_reverse($historico);
 
           if (t !== undefined) document.getElementById('valTemp').innerText = tFmt;
           if (h !== undefined) document.getElementById('valHum').innerText = hFmt;
+          document.getElementById('lastTopic').innerText = 'Último: ' + topic;
 
           const tbody = document.getElementById('feedBody');
           const tr = document.createElement('tr');
           tr.innerHTML = `
-            <td class="col-id">#${msgCounter}</td>
+            <td class="col-id">#${ultimoIdBanco + 1}</td>
             <td>${topic}</td>
             <td class="col-temp">${tFmt}</td>
             <td class="col-hum">${hFmt}</td>
@@ -405,6 +465,9 @@ $historico_grafico = array_reverse($historico);
             liveChart.data.datasets[1].data.shift();
           }
           liveChart.update();
+
+          // Sincroniza com o banco 1,5s depois para confirmar o ID gravado pelo worker Python
+          setTimeout(sincronizarBanco, 1500);
         }
       } catch (e) {}
     });
