@@ -1,0 +1,5 @@
+config.php
+.env
+*.log
+*.bak
+index.nginx-debian.html
